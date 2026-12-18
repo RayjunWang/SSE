@@ -1,0 +1,67 @@
+name: Lean proof checks and executable examples
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      LEAN_NUM_THREADS: "2"
+      PYTHONDONTWRITEBYTECODE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Test the proposed algorithm and independent verifier
+        run: |
+          set -euo pipefail
+          python3 -B algorithm/williams.py --self-test
+          python3 -B algorithm/test_codes.py -v
+          python3 -B algorithm/products.py algorithm/three-input.json > "$RUNNER_TEMP/product.json"
+          python3 -B algorithm/verify.py "$RUNNER_TEMP/product.json" algorithm/three-input.json
+          python3 -B algorithm/codes.py examples/codes.json > "$RUNNER_TEMP/positive.json"
+
+      - name: Bootstrap the pinned Lean toolchain
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz elan-init
+          ./elan-init -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Fetch locked Mathlib and build every proof
+        run: |
+          set -euo pipefail
+          lake exe cache get
+          test "$(git -C .lake/packages/mathlib rev-parse HEAD)" = 0df444a360eaa60ab8c11dca51a86af692955474
+          lake build SSE
+          git diff --exit-code -- lean-toolchain lake-manifest.json lakefile.toml
+          lake env lean -DwarningAsError=true Audit.lean
+
+      - name: Cross-check Python output with Lean
+        run: |
+          set -euo pipefail
+          for f in "$RUNNER_TEMP/positive.json" examples/valid.json examples/empty.json examples/trivial.json; do
+            lake env lean -DwarningAsError=true --run Checker.lean "$f"
+          done
+          status=0
+          lake env lean --run Checker.lean examples/invalid.json || status=$?
+          test "$status" = 1
+          status=0
+          lake env lean --run Checker.lean examples/malformed.json || status=$?
+          test "$status" = 2
